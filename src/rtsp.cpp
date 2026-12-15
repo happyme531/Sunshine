@@ -1276,6 +1276,12 @@ namespace rtsp_stream {
       config.monitor.bitrate = (int) configuredBitrateKbps;
     }
 
+    if (!video::supports_stream_mode(config.monitor)) {
+      BOOST_LOG(warning) << "Unsupported encoder mode " << config.monitor.width << "x" << config.monitor.height << " at " << config.monitor.framerate << " fps";
+      respond(sock, session, &option, 400, "BAD REQUEST", req->sequenceNumber, {});
+      return;
+    }
+
     if (config.monitor.videoFormat == 1 && video::active_hevc_mode == 1) {
       BOOST_LOG(warning) << "HEVC is disabled, yet the client requested HEVC"sv;
 

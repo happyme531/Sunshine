@@ -187,7 +187,7 @@ namespace cbs {
   /**
    * @brief Build replacement HEVC VPS/SPS bytes with Sunshine-required VUI fields.
    */
-  hevc_t make_sps_hevc(const AVCodecContext *avctx, const AVPacket *packet) {
+  hevc_t make_sps_hevc(const AVCodecContext *avctx, const AVPacket *packet, bool require_main10) {
     cbs::ctx_t ctx;
     if (ff_cbs_init(&ctx, AV_CODEC_ID_H265, nullptr)) {
       return {};
@@ -205,6 +205,21 @@ namespace cbs {
 
     auto vps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_vps;
     auto sps_p = ((CodedBitstreamH265Context *) ctx->priv_data)->active_sps;
+    if (!vps_p || !sps_p) {
+      BOOST_LOG(error) << "Missing HEVC parameter sets in keyframe";
+      return {};
+    }
+
+    if (require_main10) {
+      const auto &s = *sps_p;
+      const auto crop_x = s.conformance_window_flag ? 2LL * (int64_t(s.conf_win_left_offset) + s.conf_win_right_offset) : 0;
+      const auto crop_y = s.conformance_window_flag ? 2LL * (int64_t(s.conf_win_top_offset) + s.conf_win_bottom_offset) : 0;
+      if (s.chroma_format_idc != 1 || s.bit_depth_luma_minus8 != 2 || s.bit_depth_chroma_minus8 != 2 ||
+          s.pic_width_in_luma_samples - crop_x != avctx->width || s.pic_height_in_luma_samples - crop_y != avctx->height) {
+        BOOST_LOG(error) << "HEVC sequence does not match the requested 10-bit 4:2:0 mode";
+        return {};
+      }
+    }
 
     // These are very large structs that cannot safely be stored on the stack
     auto sps = std::make_unique<H265RawSPS>(*sps_p);

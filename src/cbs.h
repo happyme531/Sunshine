@@ -40,9 +40,10 @@ namespace cbs {
    *
    * @param ctx FFmpeg codec context that provides colorimetry and reference-frame metadata.
    * @param packet Encoded packet containing the original VPS and SPS.
+   * @param require_main10 Check bit depth, chroma and cropped size for hardware HDR.
    * @return Original and rewritten VPS/SPS bytes.
    */
-  hevc_t make_sps_hevc(const AVCodecContext *ctx, const AVPacket *packet);
+  hevc_t make_sps_hevc(const AVCodecContext *ctx, const AVPacket *packet, bool require_main10 = false);
   /**
    * @brief Build an H.264 replacement SPS for a packet.
    *

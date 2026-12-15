@@ -1,0 +1,327 @@
+diff --git a/libavcodec/mfenc.c b/libavcodec/mfenc.c
+index b5173526..725c7566 100644
+--- a/libavcodec/mfenc.c
++++ b/libavcodec/mfenc.c
+@@ -41,7 +41,7 @@ typedef struct MFContext {
+     HMODULE d3d_dll;
+     ID3D11DeviceContext* d3d_context;
+     IMFDXGIDeviceManager *dxgiManager;
+-    int resetToken;
++    UINT resetToken;
+ 
+     MFFunctions functions;
+     AVFrame *frame;
+@@ -64,6 +64,8 @@ typedef struct MFContext {
+     int opt_enc_quality;
+     int opt_enc_scenario;
+     int opt_enc_hw;
++    int opt_output_wait_ms, output_wait_ms, opt_snapshot;
++    HANDLE output_timer;
+     AVD3D11VADeviceContext* device_hwctx;
+ } MFContext;
+ 
+@@ -74,27 +76,57 @@ static int mf_setup_context(AVCodecContext *avctx);
+ // Sentinel value only used by us.
+ #define MF_INVALID_TIME AV_NOPTS_VALUE
+ 
+-static int mf_wait_events(AVCodecContext *avctx)
++enum MFWaitMode { MF_WAIT_INPUT, MF_WAIT_OUTPUT, MF_POLL_OUTPUT };
++
++/** Keep extra input credits while waiting for output. Never block GetEvent:
++ * an error or lost drain notification must not strand the capture thread. */
++static int mf_wait_events(AVCodecContext *avctx, enum MFWaitMode mode)
+ {
+     MFContext *c = avctx->priv_data;
++    int64_t start = av_gettime_relative();
++    int64_t deadline = start + c->output_wait_ms * 1000LL;
++    int64_t timeout = start + 2000000;
+ 
+     if (!c->async_events)
+         return 0;
+ 
+-    while (!(c->async_need_input || c->async_have_output || c->draining_done || c->async_marker)) {
++    while (!c->async_have_output && !c->draining_done) {
+         IMFMediaEvent *ev = NULL;
+         MediaEventType ev_id = 0;
+-        HRESULT hr = IMFMediaEventGenerator_GetEvent(c->async_events, 0, &ev);
+-        if (FAILED(hr)) {
+-            av_log(avctx, AV_LOG_ERROR, "IMFMediaEventGenerator_GetEvent() failed: %s\n",
+-                   ff_hr_str(hr));
++        HRESULT hr, status = S_OK;
++        int pending = c->async_need_input > 0;
++        if (mode == MF_WAIT_INPUT && pending)
++            break;
++        if (av_gettime_relative() >= timeout) {
++            av_log(avctx, AV_LOG_ERROR, "Timed out waiting for MFT event (drain=%d)\n", c->draining);
++            return AVERROR(ETIMEDOUT);
++        }
++        hr = IMFMediaEventGenerator_GetEvent(c->async_events, MF_EVENT_FLAG_NO_WAIT, &ev);
++        if (hr == MF_E_NO_EVENTS_AVAILABLE) {
++            LARGE_INTEGER due;
++            if (mode == MF_POLL_OUTPUT || (pending && av_gettime_relative() >= deadline))
++                break;
++            due.QuadPart = -7500;
++            if (!c->output_timer || !SetWaitableTimer(c->output_timer, &due, 0, NULL, NULL, FALSE) ||
++                WaitForSingleObject(c->output_timer, 10) != WAIT_OBJECT_0)
++                Sleep(1);
++            continue;
++        }
++        if (FAILED(hr))
++            return AVERROR_EXTERNAL;
++        hr = IMFMediaEvent_GetType(ev, &ev_id);
++        if (SUCCEEDED(hr))
++            hr = IMFMediaEvent_GetStatus(ev, &status);
++        if (FAILED(hr) || FAILED(status) || ev_id == MEError) {
++            av_log(avctx, AV_LOG_ERROR, "MFT event %u failed: %s\n", (unsigned)ev_id,
++                   ff_hr_str(FAILED(hr) ? hr : FAILED(status) ? status : E_FAIL));
++            IMFMediaEvent_Release(ev);
+             return AVERROR_EXTERNAL;
+         }
+-        IMFMediaEvent_GetType(ev, &ev_id);
+         switch (ev_id) {
+         case ff_METransformNeedInput:
+             if (!c->draining)
+-                c->async_need_input = 1;
++                c->async_need_input++;
+             break;
+         case ff_METransformHaveOutput:
+             c->async_have_output = 1;
+@@ -389,7 +421,31 @@ static int process_d3d11_frame(AVCodecContext *avctx, const AVFrame *frame, IMFS
+         return AVERROR_EXTERNAL;
+     }
+ 
+-    hr = func->MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown*)d3d11_texture, subIdx, 0, &buffer);
++    if (c->opt_snapshot) {
++        // The scaler reuses its texture on the next frame. The DXGI buffer
++        // retains this independent subresource until the MFT releases it.
++        ID3D11Texture2D *copy = NULL;
++        D3D11_TEXTURE2D_DESC desc;
++        AVD3D11VADeviceContext *hw = c->device_hwctx;
++        ID3D11Texture2D_GetDesc(d3d11_texture, &desc);
++        if (desc.MipLevels != 1 || (unsigned)subIdx >= desc.ArraySize) {
++            IMFSample_Release(sample);
++            return AVERROR(EINVAL);
++        }
++        desc.ArraySize = 1;
++        desc.MiscFlags = 0;
++        hr = ID3D11Device_CreateTexture2D(hw->device, &desc, NULL, &copy);
++        if (SUCCEEDED(hr)) {
++            hw->lock(hw->lock_ctx);
++            ID3D11DeviceContext_CopySubresourceRegion(hw->device_context, (ID3D11Resource*)copy, 0,
++                                                      0, 0, 0, (ID3D11Resource*)d3d11_texture, subIdx, NULL);
++            hw->unlock(hw->lock_ctx);
++            hr = func->MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown*)copy, 0, 0, &buffer);
++            ID3D11Texture2D_Release(copy);
++        }
++    } else {
++        hr = func->MFCreateDXGISurfaceBuffer(&IID_ID3D11Texture2D, (IUnknown*)d3d11_texture, subIdx, 0, &buffer);
++    }
+     if (FAILED(hr)) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to create DXGI surface buffer: %s\n", ff_hr_str(hr));
+         IMFSample_Release(sample);
+@@ -515,7 +571,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+ 
+     if (sample) {
+         if (c->async_events) {
+-            if ((ret = mf_wait_events(avctx)) < 0)
++            if ((ret = mf_wait_events(avctx, MF_WAIT_INPUT)) < 0)
+                 return ret;
+             if (!c->async_need_input)
+                 return AVERROR(EAGAIN);
+@@ -530,11 +586,14 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+             av_log(avctx, AV_LOG_ERROR, "failed processing input: %s\n", ff_hr_str(hr));
+             return AVERROR_EXTERNAL;
+         }
+-        c->async_need_input = 0;
++        if (c->async_events)
++            c->async_need_input--;
+     } else if (!c->draining) {
+         hr = IMFTransform_ProcessMessage(c->mft, MFT_MESSAGE_COMMAND_DRAIN, 0);
+-        if (FAILED(hr))
++        if (FAILED(hr)) {
+             av_log(avctx, AV_LOG_ERROR, "failed draining: %s\n", ff_hr_str(hr));
++            return AVERROR_EXTERNAL;
++        }
+         // Some MFTs (AC3) will send a frame after each drain command (???), so
+         // this is required to make draining actually terminate.
+         c->draining = 1;
+@@ -545,7 +604,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+     return 0;
+ }
+ 
+-static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
++static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample, enum MFWaitMode mode)
+ {
+     MFContext *c = avctx->priv_data;
+     HRESULT hr;
+@@ -559,7 +618,7 @@ static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
+         sample = NULL;
+ 
+         if (c->async_events) {
+-            if ((ret = mf_wait_events(avctx)) < 0)
++            if ((ret = mf_wait_events(avctx, mode)) < 0)
+                 return ret;
+             if (!c->async_have_output || c->draining_done) {
+                 ret = 0;
+@@ -635,6 +694,12 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+ 
+     if (!c->frame->buf[0]) {
+         ret = ff_encode_get_frame(avctx, c->frame);
++        // A delayed output may have arrived after a previous EAGAIN. Let
++        // avcodec_receive_packet drain all ready packets without new input.
++        if (ret == AVERROR(EAGAIN) && c->async_events && c->sample_sent && !c->draining) {
++            ret = mf_receive_sample(avctx, &sample, MF_POLL_OUTPUT);
++            goto receive;
++        }
+         if (ret < 0 && ret != AVERROR_EOF)
+             return ret;
+     }
+@@ -676,7 +741,8 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
+         return ret;
+ 
+-    ret = mf_receive_sample(avctx, &sample);
++    ret = mf_receive_sample(avctx, &sample, MF_WAIT_OUTPUT);
++receive:
+     if (ret < 0)
+         return ret;
+ 
+@@ -805,6 +871,28 @@ static int64_t mf_encv_output_score(AVCodecContext *avctx, IMFMediaType *type)
+     return score;
+ }
+ 
++/** Match the actual D3D11 surface instead of assuming every texture is NV12. */
++static enum AVPixelFormat mf_surface_format(const AVCodecContext *avctx)
++{
++    if (avctx->pix_fmt == AV_PIX_FMT_D3D11 && avctx->hw_frames_ctx)
++        return ((const AVHWFramesContext *)avctx->hw_frames_ctx->data)->sw_format;
++    return avctx->pix_fmt == AV_PIX_FMT_D3D11 ? AV_PIX_FMT_NV12 : avctx->pix_fmt;
++}
++
++/** Carry the HDR color description through both sides of the MFT. */
++static void mf_set_hdr_color(const AVCodecContext *avctx, IMFMediaType *type)
++{
++    if (avctx->color_primaries == AVCOL_PRI_BT2020)
++        IMFAttributes_SetUINT32(type, &MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020);
++    if (avctx->color_trc == AVCOL_TRC_SMPTE2084)
++        IMFAttributes_SetUINT32(type, &MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084);
++    if (avctx->colorspace == AVCOL_SPC_BT2020_NCL)
++        IMFAttributes_SetUINT32(type, &MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10);
++    if (avctx->color_range != AVCOL_RANGE_UNSPECIFIED)
++        IMFAttributes_SetUINT32(type, &MF_MT_VIDEO_NOMINAL_RANGE,
++                                avctx->color_range == AVCOL_RANGE_JPEG ? MFNominalRange_0_255 : MFNominalRange_16_235);
++}
++
+ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
+ {
+     MFContext *c = avctx->priv_data;
+@@ -821,7 +909,12 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
+ 
+     ff_MFSetAttributeRatio((IMFAttributes *)type, &MF_MT_FRAME_RATE, framerate.num, framerate.den);
+ 
+-    // (MS HEVC supports eAVEncH265VProfile_Main_420_8 only.)
++    if (mf_surface_format(avctx) == AV_PIX_FMT_P010 &&
++        (avctx->codec_id == AV_CODEC_ID_HEVC || avctx->codec_id == AV_CODEC_ID_AV1)) {
++        // Both eAVEncH265VProfile_Main_420_10 and eAVEncAV1VProfile_Main_420_10 are 2.
++        IMFAttributes_SetUINT32(type, &MF_MT_MPEG2_PROFILE, 2);
++        mf_set_hdr_color(avctx, type);
++    }
+     if (avctx->codec_id == AV_CODEC_ID_H264) {
+         UINT32 profile = ff_eAVEncH264VProfile_Base;
+         switch (avctx->profile) {
+@@ -877,8 +970,15 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
+         if (c->opt_enc_scenario >= 0)
+             ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVScenarioInfo, FF_VAL_VT_UI4(c->opt_enc_scenario));
+ 
+-        if (avctx->flags & AV_CODEC_FLAG_LOW_DELAY)
+-            ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVLowLatencyMode, FF_VAL_VT_UI4(1));
++        if (avctx->flags & AV_CODEC_FLAG_LOW_DELAY) {
++            // On the Qualcomm AV1 encoder a VT_UI4 request succeeds but leaves
++            // low latency disabled. Its negotiated property is a VARIANT_BOOL.
++            HRESULT hr = ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVLowLatencyMode,
++                                             avctx->codec_id == AV_CODEC_ID_AV1 ?
++                                             FF_VAL_VT_BOOL(VARIANT_TRUE) : FF_VAL_VT_UI4(1));
++            if (FAILED(hr))
++                av_log(avctx, AV_LOG_WARNING, "MFT low latency request failed: %s\n", ff_hr_str(hr));
++        }
+     }
+ 
+     return 0;
+@@ -889,7 +989,7 @@ static int64_t mf_encv_input_score(AVCodecContext *avctx, IMFMediaType *type)
+     enum AVPixelFormat pix_fmt = ff_media_type_to_pix_fmt((IMFAttributes *)type);
+ 
+     if (avctx->pix_fmt == AV_PIX_FMT_D3D11) {
+-        if (pix_fmt != AV_PIX_FMT_NV12) {
++        if (pix_fmt != mf_surface_format(avctx)) {
+             return -1; // can not use
+         }
+     }
+@@ -907,7 +1007,7 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
+     AVRational framerate;
+ 
+     if (avctx->pix_fmt == AV_PIX_FMT_D3D11) {
+-        if (pix_fmt != AV_PIX_FMT_NV12 && pix_fmt != AV_PIX_FMT_D3D11) {
++        if (pix_fmt != mf_surface_format(avctx)) {
+             av_log(avctx, AV_LOG_ERROR, "unsupported input pixel format set\n");
+             return AVERROR(EINVAL);
+         }
+@@ -918,6 +1018,9 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
+         }
+     }
+ 
++    if (pix_fmt == AV_PIX_FMT_P010)
++        mf_set_hdr_color(avctx, type);
++
+     ff_MFSetAttributeSize((IMFAttributes *)type, &MF_MT_FRAME_SIZE, avctx->width, avctx->height);
+     IMFAttributes_SetUINT32(type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+ 
+@@ -1292,6 +1395,29 @@ static int mf_init_encoder(AVCodecContext *avctx)
+     if ((ret = mf_setup_context(avctx)) < 0)
+         return ret;
+ 
++    if (avctx->codec_id == AV_CODEC_ID_AV1 && c->codec_api &&
++        (avctx->flags & AV_CODEC_FLAG_LOW_DELAY)) {
++        // Values read before SetInputType can still reflect device defaults.
++        VARIANT latency = { 0 }, bframes = { 0 };
++        HRESULT a = ICodecAPI_GetValue(c->codec_api, &ff_CODECAPI_AVLowLatencyMode, &latency);
++        HRESULT b = ICodecAPI_GetValue(c->codec_api, &ff_CODECAPI_AVEncMPVDefaultBPictureCount, &bframes);
++        if (SUCCEEDED(a) && latency.vt == VT_BOOL && SUCCEEDED(b) && bframes.vt == VT_UI4) {
++#if defined(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) && !HAVE_UWP
++            if (latency.boolVal && !bframes.ulVal && c->async_events && use_hw && c->opt_output_wait_ms) {
++                c->output_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
++                                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
++                if (c->output_timer)
++                    c->output_wait_ms = c->opt_output_wait_ms;
++            }
++#endif
++            av_log(avctx, AV_LOG_INFO, "AV1 MFT negotiated low latency=%d B-frames=%u output wait limit=%d ms\n",
++                   !!latency.boolVal, (unsigned)bframes.ulVal, c->output_wait_ms);
++        } else
++            av_log(avctx, AV_LOG_VERBOSE, "AV1 MFT latency or B-frame readback unavailable\n");
++        VariantClear(&latency);
++        VariantClear(&bframes);
++    }
++
+     if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER && c->async_events &&
+         c->is_video && !avctx->extradata) {
+         int sleep = 10000, total = 0;
+@@ -1374,6 +1500,8 @@ static int mf_close(AVCodecContext *avctx)
+ {
+     MFContext *c = avctx->priv_data;
+ 
++    if (c->output_timer)
++        CloseHandle(c->output_timer);
+     if (c->codec_api)
+         ICodecAPI_Release(c->codec_api);
+ 
+@@ -1471,6 +1599,10 @@ static const AVOption venc_opts[] = {
+     { "display_remoting_with_feature_map", "Display remoting with feature map", 0, AV_OPT_TYPE_CONST, {.i64 = ff_eAVScenarioInfo_DisplayRemotingWithFeatureMap}, 0, 0, VE, .unit = "scenario"},
+ 
+     {"quality",       "Quality", OFFSET(opt_enc_quality), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 100, VE},
++    {"d3d11_snapshot", "Give each asynchronous sample its own D3D11 texture",
++        OFFSET(opt_snapshot), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE},
++    {"av1_output_wait_ms", "AV1 low-latency wait after an extra input request (ms)",
++        OFFSET(opt_output_wait_ms), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 100, VE},
+     {"hw_encoding",   "Force hardware encoding", OFFSET(opt_enc_hw), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VE},
+     {NULL}
+ };

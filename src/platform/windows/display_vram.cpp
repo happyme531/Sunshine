@@ -3,7 +3,9 @@
  * @brief Definitions for handling video ram.
  */
 // standard includes
+#include <array>
 #include <cmath>
+#include <cstdlib>
 
 // platform includes
 #include <d3dcompiler.h>
@@ -470,6 +472,19 @@ namespace platf::dxgi {
    */
   class d3d_base_encode_device final {
   public:
+    ~d3d_base_encode_device() {
+      if (adreno_x1 && device_ctx) {
+        // Release views and pending rendering state before the driver's
+        // asynchronous Media Foundation device teardown.
+        device_ctx->ClearState();
+        out_Y_or_YUV_rtv.reset();
+        out_UV_rtv.reset();
+        output_texture.reset();
+        img_ctx_map.clear();
+        device_ctx->Flush();
+      }
+    }
+
     /**
      * @brief Convert a captured D3D image into encoder input textures.
      *
@@ -487,6 +502,43 @@ namespace platf::dxgi {
       }
 
       auto &img = (img_d3d_t &) img_base;
+      auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
+        device_ctx->PSSetShaderResources(0, 1, &input);
+
+        // Draw Y/YUV
+        device_ctx->OMSetRenderTargets(1, &out_Y_or_YUV_rtv, nullptr);
+        device_ctx->VSSetShader(convert_Y_or_YUV_vs.get(), nullptr, 0);
+        device_ctx->PSSetShader(img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? convert_Y_or_YUV_fp16_ps.get() : convert_Y_or_YUV_ps.get(), nullptr, 0);
+        auto viewport_count = (format == DXGI_FORMAT_R16_UINT) ? 3 : 1;
+        assert(viewport_count <= y_or_yuv_viewports.size());
+        device_ctx->RSSetViewports(viewport_count, y_or_yuv_viewports.data());
+        device_ctx->Draw(3 * viewport_count, 0);  // vertex shader will spread vertices across viewports
+
+        // Draw UV if needed
+        if (out_UV_rtv) {
+          assert(format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010);
+          device_ctx->OMSetRenderTargets(1, &out_UV_rtv, nullptr);
+          device_ctx->VSSetShader(convert_UV_vs.get(), nullptr, 0);
+          device_ctx->PSSetShader(img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? convert_UV_fp16_ps.get() : convert_UV_ps.get(), nullptr, 0);
+          device_ctx->RSSetViewports(1, &uv_viewport);
+          device_ctx->Draw(3, 0);
+        }
+      };
+
+      // The Adreno P010 clear path must also initialize the blank frame
+      // used for the encoder probe. Draw once after applying the color matrix.
+      if (!rtvs_cleared && ((adreno_x1 && format == DXGI_FORMAT_P010) || !img.blank)) {
+        auto black = create_black_texture_for_rtv_clear();
+        if (black) {
+          draw(black, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear);
+          ID3D11ShaderResourceView *empty = nullptr;
+          device_ctx->PSSetShaderResources(0, 1, &empty);
+        } else if (adreno_x1 && format == DXGI_FORMAT_P010) {
+          return -1;
+        }
+        rtvs_cleared = true;
+      }
+
       if (!img.blank) {
         auto &img_ctx = img_ctx_map[img.id];
 
@@ -500,38 +552,6 @@ namespace platf::dxgi {
         if (status != S_OK) {
           BOOST_LOG(error) << "Failed to acquire encoder mutex [0x"sv << util::hex(status).to_string_view() << ']';
           return -1;
-        }
-
-        auto draw = [&](auto &input, auto &y_or_yuv_viewports, auto &uv_viewport) {
-          device_ctx->PSSetShaderResources(0, 1, &input);
-
-          // Draw Y/YUV
-          device_ctx->OMSetRenderTargets(1, &out_Y_or_YUV_rtv, nullptr);
-          device_ctx->VSSetShader(convert_Y_or_YUV_vs.get(), nullptr, 0);
-          device_ctx->PSSetShader(img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? convert_Y_or_YUV_fp16_ps.get() : convert_Y_or_YUV_ps.get(), nullptr, 0);
-          auto viewport_count = (format == DXGI_FORMAT_R16_UINT) ? 3 : 1;
-          assert(viewport_count <= y_or_yuv_viewports.size());
-          device_ctx->RSSetViewports(viewport_count, y_or_yuv_viewports.data());
-          device_ctx->Draw(3 * viewport_count, 0);  // vertex shader will spread vertices across viewports
-
-          // Draw UV if needed
-          if (out_UV_rtv) {
-            assert(format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010);
-            device_ctx->OMSetRenderTargets(1, &out_UV_rtv, nullptr);
-            device_ctx->VSSetShader(convert_UV_vs.get(), nullptr, 0);
-            device_ctx->PSSetShader(img.format == DXGI_FORMAT_R16G16B16A16_FLOAT ? convert_UV_fp16_ps.get() : convert_UV_ps.get(), nullptr, 0);
-            device_ctx->RSSetViewports(1, &uv_viewport);
-            device_ctx->Draw(3, 0);
-          }
-        };
-
-        // Clear render target view(s) once so that the aspect ratio mismatch "bars" appear black
-        if (!rtvs_cleared) {
-          auto black = create_black_texture_for_rtv_clear();
-          if (black) {
-            draw(black, out_Y_or_YUV_viewports_for_clear, out_UV_viewport_for_clear);
-          }
-          rtvs_cleared = true;
         }
 
         // Draw captured frame
@@ -753,7 +773,9 @@ namespace platf::dxgi {
         case DXGI_FORMAT_P010:
           rtv_Y_or_YUV_format = DXGI_FORMAT_R16_UNORM;
           rtv_UV_format = DXGI_FORMAT_R16G16_UNORM;
-          rtv_simple_clear = true;
+          // The X1-85 driver clears luma when asked to clear the UV view.
+          // Drawing into the two views respects both P010 plane offsets.
+          rtv_simple_clear = !adreno_x1;
           break;
 
         case DXGI_FORMAT_AYUV:
@@ -823,6 +845,9 @@ namespace platf::dxgi {
      * @return 0 on success; nonzero or negative platform status on failure.
      */
     int init(std::shared_ptr<platf::display_t> display, adapter_t::pointer adapter_p, pix_fmt_e pix_fmt) {
+      DXGI_ADAPTER_DESC adapter_desc {};
+      adreno_x1 = SUCCEEDED(adapter_p->GetDesc(&adapter_desc)) &&
+                  adapter_desc.VendorId == 0x4D4F4351 && adapter_desc.DeviceId == 0x36334330;
       switch (pix_fmt) {
         case pix_fmt_e::nv12:
           format = DXGI_FORMAT_NV12;
@@ -875,6 +900,20 @@ namespace platf::dxgi {
       if (FAILED(status)) {
         BOOST_LOG(error) << "Failed to create encoder D3D11 device [0x"sv << util::hex(status).to_string_view() << ']';
         return -1;
+      }
+
+      if (adreno_x1) {
+        // MF workers and the conversion code share this immediate context.
+        multithread_t mt;
+        if (FAILED(device_ctx->QueryInterface(IID_ID3D11Multithread, (void **) &mt))) {
+          BOOST_LOG(error) << "Adreno immediate context lacks ID3D11Multithread";
+          return -1;
+        }
+        mt->SetMultithreadProtected(TRUE);
+        if (!mt->GetMultithreadProtected()) {
+          BOOST_LOG(error) << "Cannot enable Adreno D3D11 multithread protection";
+          return -1;
+        }
       }
 
       dxgi::dxgi_t dxgi;
@@ -1063,6 +1102,7 @@ namespace platf::dxgi {
 
     render_target_t out_Y_or_YUV_rtv;  ///< Out y or YUV rtv.
     render_target_t out_UV_rtv;  ///< Out UV rtv.
+    bool adreno_x1 = false;  ///< Apply X1-85 video device workarounds only on this adapter.
     bool rtvs_cleared = false;  ///< Whether render-target views have been cleared for the frame.
 
     // d3d_img_t::id -> encoder_img_ctx_t
@@ -1962,7 +2002,35 @@ namespace platf::dxgi {
     t.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
     t.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 
-    auto status = device->CreateTexture2D(&t, nullptr, &img->capture_texture);
+    // In the isolated probe only, send synthetic scRGB through the same shared
+    // texture, capture mutex and conversion shaders used by normal HDR frames.
+    D3D11_SUBRESOURCE_DATA initial {};
+    using sc_rgb = std::array<std::uint16_t, 4>;
+    std::vector<sc_rgb> pixels;
+    if (dummy && std::getenv("SUNSHINE_PROBE_ONLY") && std::getenv("SUNSHINE_DUMP_PROBE") &&
+        std::getenv("SUNSHINE_HDR_BARS") && is_hdr()) {
+      // FP16 black, 10/80/320/1000 nit grays, followed by the scRGB primaries.
+      constexpr sc_rgb bars[] = {
+        {0, 0, 0, 0x3c00}, {0x3000, 0x3000, 0x3000, 0x3c00},
+        {0x3c00, 0x3c00, 0x3c00, 0x3c00}, {0x4400, 0x4400, 0x4400, 0x3c00},
+        {0x4a40, 0x4a40, 0x4a40, 0x3c00}, {0x3c00, 0, 0, 0x3c00},
+        {0, 0x3c00, 0, 0x3c00}, {0, 0, 0x3c00, 0x3c00}
+      };
+      pixels.resize(static_cast<std::size_t>(t.Width) * t.Height);
+      for (UINT x = 0; x < t.Width; ++x) {
+        pixels[x] = bars[x * std::size(bars) / t.Width];
+      }
+      for (UINT y = 1; y < t.Height; ++y) {
+        std::copy_n(pixels.data(), t.Width, pixels.data() + y * t.Width);
+      }
+      img->blank = false;
+      img->format = t.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      img->pixel_pitch = sizeof(sc_rgb);
+      img->row_pitch = img->width * img->pixel_pitch;
+      initial.pSysMem = pixels.data();
+      initial.SysMemPitch = static_cast<UINT>(img->row_pitch);
+    }
+    auto status = device->CreateTexture2D(&t, initial.pSysMem ? &initial : nullptr, &img->capture_texture);
     if (FAILED(status)) {
       BOOST_LOG(error) << "Failed to create img buf texture [0x"sv << util::hex(status).to_string_view() << ']';
       return -1;
