@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <codecvt>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -462,7 +463,15 @@ int main(int argc, char *argv[]) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;
   }
 
-  if (video::probe_encoders()) {
+  const auto probe_result = video::probe_encoders();
+  // Local diagnostic mode stops before opening any listeners or advertising the host.
+  if (std::getenv("SUNSHINE_PROBE_ONLY")) {
+    shutdown_event->raise(true);
+    task_pool.stop();
+    task_pool.join();
+    return probe_result;
+  }
+  if (probe_result) {
     BOOST_LOG(error) << "Video failed to find working encoder"sv;
   }
 

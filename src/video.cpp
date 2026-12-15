@@ -39,6 +39,18 @@ extern "C" {
 #include "video.h"
 #include "video_capture_groups.h"
 
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+  #define SUNSHINE_QCOM_VIDEO
+  #include "platform/windows/qcom_av1_stream.h"
+  #include "platform/windows/qcom_hevc.h"
+
+  #include <cstdio>
+  #include <cstdlib>
+  #include <cstring>
+  #include <map>
+  #include <timeapi.h>
+#endif
+
 #ifdef _WIN32
 extern "C" {
   #include <libavutil/hwcontext_d3d11va.h>
@@ -458,12 +470,27 @@ namespace video {
     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
 
     ~avcodec_encode_session_t() {
+#ifdef SUNSHINE_QCOM_VIDEO
+      if (track_mf) {
+        // The X1 MFT owns independent input samples. Unbind the converter
+        // while the MFT workers still exist. ClearState after releasing the
+        // MFT has blocked on the D3D11 context lock. FFmpeg retains
+        // its own device reference through hw_frames_ctx until after drain.
+        device.reset();
+      }
+#endif
       // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
-      if (avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
+      if (avcodec_ctx && avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
         packet_raw_avcodec pkt;
         while (avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet) == 0);
       }
 
+#ifdef SUNSHINE_QCOM_VIDEO
+      if (qcom_encoder && FAILED(qcom_encoder->close())) {
+        BOOST_LOG(error) << "Qualcomm shutdown failed. Resources quarantined, restart Sunshine before retrying HDR";
+      }
+      qcom_encoder.reset();
+#endif
       // Order matters here because the context relies on the hwdevice still being valid
       avcodec_ctx.reset();
       device.reset();
@@ -477,6 +504,11 @@ namespace video {
      * @return Reference or value produced by the operator.
      */
     avcodec_encode_session_t &operator=(avcodec_encode_session_t &&other) {
+#ifdef SUNSHINE_QCOM_VIDEO
+      qcom_encoder = std::move(other.qcom_encoder);
+      mf_pending = std::move(other.mf_pending);
+      track_mf = other.track_mf;
+#endif
       device = std::move(other.device);
       avcodec_ctx = std::move(other.avcodec_ctx);
       replacements = std::move(other.replacements);
@@ -535,6 +567,12 @@ namespace video {
       request_idr_frame();
     }
 
+#ifdef SUNSHINE_QCOM_VIDEO
+    std::unique_ptr<qcom::Encoder> qcom_encoder;
+    /// Match IDR requests by input PTS. Capture times use the common timestamp queue.
+    std::map<int64_t, bool> mf_pending;
+    bool track_mf = false;
+#endif
     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
 
@@ -1246,8 +1284,8 @@ namespace video {
       AV_HWDEVICE_TYPE_D3D11VA,
       AV_HWDEVICE_TYPE_NONE,
       AV_PIX_FMT_D3D11,
-      AV_PIX_FMT_NV12,  // SDR 4:2:0 8-bit (only format Qualcomm supports)
-      AV_PIX_FMT_NONE,  // No HDR - Qualcomm MF only supports 8-bit
+      AV_PIX_FMT_NV12,  // SDR 4:2:0 8-bit
+      AV_PIX_FMT_P010,  // Probe 10-bit support separately for HEVC and AV1.
       AV_PIX_FMT_NONE,  // No YUV444 SDR
       AV_PIX_FMT_NONE,  // No YUV444 HDR
       dxgi_init_avcodec_hardware_input_buffer
@@ -1662,6 +1700,21 @@ namespace video {
     return encoder_probe_state().modes;
   }
 
+#ifdef SUNSHINE_QCOM_VIDEO
+  static std::atomic_uint qcom_hdr_modes {0};  ///< Private modes confirmed by the most recent probe.
+#endif
+
+  /// Reject unsupported active dimensions before starting capture or allocating surfaces.
+  bool supports_stream_mode(const config_t &config) {
+#ifdef SUNSHINE_QCOM_VIDEO
+    if (config.dynamicRange && !config.chromaSamplingType && (config.videoFormat == format_hevc || config.videoFormat == format_av1) && encoder_probe_state().encoders_by_format[config.videoFormat] == &mediafoundation && (qcom_hdr_modes.load() & (1u << config.videoFormat))) {
+      return qcom::valid_mode(config.width, config.height, config.framerate, 1) &&
+             (config.framerateX100 <= 0 || qcom::valid_mode(config.width, config.height, config.framerateX100, 100));
+    }
+#endif
+    return true;
+  }
+
   int active_hevc_mode;  ///< HEVC mode selected by the most recent encoder probe.
   int active_av1_mode;  ///< AV1 mode selected by the most recent encoder probe.
   bool last_encoder_probe_supported_ref_frames_invalidation = false;  ///< Whether the last probe found reference-frame invalidation support.
@@ -2070,6 +2123,87 @@ namespace video {
 
     return std::nullopt;
   }
+#ifdef SUNSHINE_QCOM_VIDEO
+  // Rewrite the parameter sets while the packet is owned here. The video UMD
+  // leaves colorimetry unspecified even when fed BT.2020/PQ samples.
+  static int encode_qcom(avcodec_encode_session_t &session, AVPacket *packet) {
+    auto *frame = session.device->frame;
+    auto *texture = reinterpret_cast<ID3D11Texture2D *>(frame->data[0]);
+    const bool requested = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+    std::vector<uint8_t> bytes;
+    const auto hr = session.qcom_encoder->encode(texture, static_cast<UINT>(reinterpret_cast<uintptr_t>(frame->data[1])), requested, bytes);
+    if (FAILED(hr)) {
+      BOOST_LOG(error) << "Qualcomm " << (session.qcom_encoder->is_av1() ? "AV1" : "HEVC")
+                       << " Main10 submission failed, HRESULT 0x" << std::hex << hr;
+      return -1;
+    }
+
+    if (session.qcom_encoder->is_av1()) {
+      if (av_new_packet(packet, static_cast<int>(bytes.size())) < 0) {
+        return -1;
+      }
+      std::memcpy(packet->data, bytes.data(), bytes.size());
+      if (session.qcom_encoder->is_key_picture()) {
+        if (!qcom::av1_sequence(*session.avcodec_ctx, *packet, true)) {
+          BOOST_LOG(error) << "Qualcomm AV1 keyframe lacks a valid 10-bit 4:2:0 sequence header";
+          return -1;
+        }
+        packet->flags |= AV_PKT_FLAG_KEY;
+      }
+      packet->pts = packet->dts = frame->pts;
+      return 0;
+    }
+
+    // Validate the first VCL NAL in the Annex B picture, including unsolicited IDRs.
+    int picture = -1;
+    bool vps = false, sps = false, pps = false;
+    for (size_t i = 0; i + 4 < bytes.size(); ++i) {
+      if (!bytes[i] && !bytes[i + 1] && bytes[i + 2] == 1) {
+        const auto type = (bytes[i + 3] >> 1) & 63;
+        if (type < 32) {
+          picture = type;
+          break;
+        }
+        vps |= type == 32;
+        sps |= type == 33;
+        pps |= type == 34;
+      }
+    }
+    const bool idr = picture == 19 || picture == 20;
+    if (picture < 0 || (requested && !idr) || (idr && !(vps && sps && pps))) {
+      BOOST_LOG(error) << "Unexpected HEVC access unit, VCL type " << picture;
+      return -1;
+    }
+
+    if (idr) {
+      // The CBS reader needs FFmpeg's zero padding past the payload.
+      if (av_new_packet(packet, static_cast<int>(bytes.size())) < 0) {
+        return -1;
+      }
+      std::memcpy(packet->data, bytes.data(), bytes.size());
+      auto sets = cbs::make_sps_hevc(session.avcodec_ctx.get(), packet, true);
+      av_packet_unref(packet);
+      for (const auto *nal : {&sets.vps, &sets.sps}) {
+        const auto pos = std::search(bytes.begin(), bytes.end(), std::begin(nal->old), std::end(nal->old));
+        if (pos == bytes.end() || !nal->old.size() || !nal->_new.size()) {
+          BOOST_LOG(error) << "Qualcomm HEVC parameter set rewrite failed";
+          return -1;
+        }
+        auto next = bytes.erase(pos, pos + nal->old.size());
+        bytes.insert(next, std::begin(nal->_new), std::end(nal->_new));
+      }
+    }
+    if (av_new_packet(packet, static_cast<int>(bytes.size())) < 0) {
+      return -1;
+    }
+    std::memcpy(packet->data, bytes.data(), bytes.size());
+    packet->pts = packet->dts = frame->pts;
+    if (idr) {
+      packet->flags |= AV_PKT_FLAG_KEY;
+    }
+    return 0;
+  }
+#endif
 
   /**
    * @brief Drain encoded packets from an FFmpeg encoder session.
@@ -2085,12 +2219,35 @@ namespace video {
     auto &frame = session.device->frame;
     frame->pts = frame_nr;
 
+#ifdef SUNSHINE_QCOM_VIDEO
+    if (session.qcom_encoder) {
+      auto packet = std::make_unique<packet_raw_avcodec>();
+      if (!packet->av_packet || encode_qcom(session, packet->av_packet)) {
+        return -1;
+      }
+      packet->frame_timestamp = frame_timestamp;
+      packet->channel_data = channel_data;
+      packets->raise(std::move(packet));
+      return 0;
+    }
+#endif
+
     remember_frame_timestamp(session.frame_timestamps, frame_nr, frame_timestamp);
 
     auto &ctx = session.avcodec_ctx;
 
     auto &sps = session.sps;
     auto &vps = session.vps;
+
+#ifdef SUNSHINE_QCOM_VIDEO
+    if (session.track_mf) {
+      if (session.mf_pending.size() >= 32) {
+        BOOST_LOG(error) << "Media Foundation exceeded the maximum number of outstanding frames";
+        return -1;
+      }
+      session.mf_pending[frame_nr] = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+    }
+#endif
 
     // send the frame to the encoder
     auto ret = avcodec_send_frame(ctx.get(), frame);
@@ -2113,10 +2270,22 @@ namespace video {
       }
 
       if (av_packet->flags & AV_PKT_FLAG_KEY) {
-        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
+        BOOST_LOG(debug) << "Frame "sv << av_packet->pts << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
       }
 
-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
+      bool requested_key = (frame->flags & AV_FRAME_FLAG_KEY) != 0;
+#ifdef SUNSHINE_QCOM_VIDEO
+      if (session.track_mf) {
+        const auto it = session.mf_pending.find(av_packet->pts);
+        if (it == session.mf_pending.end()) {
+          BOOST_LOG(error) << "Unmatched Media Foundation output PTS " << av_packet->pts;
+          return -1;
+        }
+        requested_key = it->second;
+        session.mf_pending.erase(it);
+      }
+#endif
+      if (requested_key && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
         BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
       }
 
@@ -2315,6 +2484,10 @@ namespace video {
     // Note: If we later end up needing multiple sets of
     // fallback options, we may need to allow more retries
     // to try applying each set.
+#ifdef SUNSHINE_QCOM_VIDEO
+    std::unique_ptr<qcom::Encoder> qcom_encoder;
+    bool snapshot_mf = false;
+#endif
     avcodec_ctx_t ctx;
     for (int retries = 0; retries < 2; retries++) {
       ctx.reset(avcodec_alloc_context3(codec));
@@ -2559,6 +2732,40 @@ namespace video {
       // Allow the encoding device a final opportunity to set/unset or override any options
       encode_device->init_codec_options(ctx.get(), &options);
 
+#ifdef SUNSHINE_QCOM_VIDEO
+      // Keep the D3D11 converter, AVFrame and color metadata for both codecs.
+      // Only select the private ABI on the verified device and driver.
+      const bool direct_av1 = video_format.name == "av1_mf";
+      if ((direct_av1 || video_format.name == "hevc_mf") && sw_fmt == AV_PIX_FMT_P010 && qcom::Encoder::supported(encode_device->d3d11_device)) {
+        av_dict_free(&options);
+        qcom_encoder = std::make_unique<qcom::Encoder>();
+        const auto codec_kind = direct_av1 ? qcom::Codec::av1 : qcom::Codec::hevc;
+        const auto hr = qcom_encoder->open(encode_device->d3d11_device, ctx->width, ctx->height, fps.num, fps.den, bitrate, true, codec_kind);
+        const auto name = direct_av1 ? "AV1" : "HEVC";
+        if (FAILED(hr)) {
+          BOOST_LOG(error) << "Qualcomm " << name << " Main10 session failed, HRESULT 0x" << std::hex << hr;
+          return nullptr;
+        }
+        if (direct_av1 && !qcom::av1_header_matches(*ctx, qcom_encoder->sequence_header())) {
+          BOOST_LOG(error) << "Qualcomm AV1 session did not negotiate a 10-bit 4:2:0 sequence";
+          return nullptr;
+        }
+        BOOST_LOG(info) << "Qualcomm " << name << " Main10 via D3D11 Video, P010, " << ctx->width << "x" << ctx->height;
+        break;
+      }
+      // The public MF path needs the same resource lifetime on newer drivers.
+      // Never use this hardware-only predicate to authorize private requests.
+      snapshot_mf = encoder.name == "mediafoundation" && ctx->hw_frames_ctx &&
+                    qcom::Session::is_x1(encode_device->d3d11_device);
+      if (snapshot_mf) {
+        av_dict_set_int(&options, "d3d11_snapshot", 1, 0);
+        if (direct_av1) {
+          const bool control = std::getenv("SUNSHINE_PROBE_ONLY") && std::getenv("SUNSHINE_DUMP_PROBE") &&
+                               std::getenv("SUNSHINE_AV1_QUEUE_CONTROL");
+          av_dict_set_int(&options, "av1_output_wait_ms", control ? 0 : 50, 0);
+        }
+      }
+#endif
       // avcodec_open2() leaves rejected or unused options in the dictionary; free them before a retry or return.
       const auto status = avcodec_open2(ctx.get(), codec, &options);
       av_dict_free(&options);
@@ -2656,6 +2863,10 @@ namespace video {
       // 0 ==> don't inject, 1 ==> inject for h264, 2 ==> inject for hevc
       config.videoFormat <= 1 ? (1 - static_cast<int>(video_format[encoder_t::VUI_PARAMETERS])) * (1 + config.videoFormat) : 0
     );
+#ifdef SUNSHINE_QCOM_VIDEO
+    session->qcom_encoder = std::move(qcom_encoder);
+    session->track_mf = snapshot_mf && !session->qcom_encoder;
+#endif
 
     return session;
   }
@@ -2738,8 +2949,9 @@ namespace video {
    * @param reinit_event Signal raised while the encoder/display is reinitializing.
    * @param encoder Selected encoder.
    * @param channel_data Stream session carried with each encoded packet.
+   * @return True on display reinitialization or normal shutdown. False on encoder failure.
    */
-  void encode_run(
+  bool encode_run(
     int &frame_nr,  // Store progress of the frame number
     safe::mail_t mail,
     img_event_t images,
@@ -2752,7 +2964,7 @@ namespace video {
   ) {
     auto session = make_encode_session(disp.get(), encoder, config, disp->width, disp->height, std::move(encode_device));
     if (!session) {
-      return;
+      return false;
     }
 
     // As a workaround for NVENC hangs and to generally speed up encoder reinit,
@@ -2789,7 +3001,7 @@ namespace video {
       // in a separate scope.
       auto dummy_img = disp->alloc_img();
       if (!dummy_img || disp->dummy_img(dummy_img.get()) || session->convert(*dummy_img)) {
-        return;
+        return false;
       }
     }
 
@@ -2819,7 +3031,7 @@ namespace video {
           frame_timestamp = img->frame_timestamp;
           if (session->convert(*img)) {
             BOOST_LOG(error) << "Could not convert image"sv;
-            return;
+            return false;
           }
         } else if (!images->running()) {
           break;
@@ -2842,7 +3054,7 @@ namespace video {
 
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
-        return;
+        return false;
       }
 
       session->request_normal_frame();
@@ -2851,6 +3063,7 @@ namespace video {
       // This is useful for KVM switch scenarios where mouse may disappear during streaming
       platf::enable_mouse_keys();
     }
+    return true;
   }
 
   input::touch_port_t make_port(platf::display_t *display, const config_t &config) {
@@ -3276,17 +3489,11 @@ namespace video {
       }
       hdr_event->raise(std::move(hdr_info));
 
-      encode_run(
-        frame_nr,
-        mail,
-        images,
-        config,
-        display,
-        std::move(encode_device),
-        ref->reinit_event,
-        encoder,
-        channel_data
-      );
+      if (!encode_run(frame_nr, mail, images, config, display, std::move(encode_device), ref->reinit_event, encoder, channel_data) && !ref->reinit_event.peek()) {
+        // A broken session must not cause an unbounded device creation loop.
+        BOOST_LOG(error) << "Encoder failed, ending the affected stream";
+        return;
+      }
     }
   }
 
@@ -3375,8 +3582,74 @@ namespace video {
     session->request_idr_frame();
 
     auto packets = mail::man->queue<packet_t>(mail::video_packets);
-    while (!packets->peek()) {
-      if (encode(1, *session, packets, nullptr, {})) {
+#ifdef SUNSHINE_QCOM_VIDEO
+    if (std::getenv("SUNSHINE_PROBE_ONLY") && std::getenv("SUNSHINE_DUMP_PROBE") && encoder.name == "mediafoundation" && config.videoFormat == format_av1 && !config.dynamicRange) {
+      // The asynchronous MFT can request several inputs before delivering a packet.
+      // Record the queue depth against unique PTS using only the dummy image above.
+      using file_t = std::unique_ptr<FILE, decltype(&std::fclose)>;
+      file_t dump(std::fopen("probe-av1-8.obu", "wb"), std::fclose);
+      file_t metrics(std::fopen("probe-av1-8.csv", "w"), std::fclose);
+      if (!dump || !metrics) {
+        return -1;
+      }
+      // Match the stream's capture rate. The normal streaming timer setup
+      // is inactive in this local probe, so pair our own request and release.
+      const bool short_period = timeBeginPeriod(1) == TIMERR_NOERROR;
+      auto restore_timer = util::fail_guard([short_period]() {
+        if (short_period) {
+          timeEndPeriod(1);
+        }
+      });
+      const auto epoch = std::chrono::steady_clock::now();
+      const auto interval = video::capture_frame_interval(config);
+      std::fprintf(metrics.get(), "submitted,pts,key,bytes,elapsed_us,start_us\n");
+      constexpr int sample_count = 120;
+      std::array<std::chrono::steady_clock::time_point, sample_count + 16> starts {};
+      int received = 0;
+      int first_output = 0;
+      int max_lag = 0;
+      for (int i = 1; i <= static_cast<int>(starts.size()) && received < sample_count; ++i) {
+        if (i == 1 || i == 5) {
+          session->request_idr_frame();
+        } else {
+          session->request_normal_frame();
+        }
+        std::this_thread::sleep_until(epoch + (i - 1) * interval);
+        starts[i - 1] = std::chrono::steady_clock::now();
+        if (encode(i, *session, packets, nullptr, {})) {
+          return -1;
+        }
+        while (packets->peek()) {
+          auto pkt = packets->pop();
+          if (received >= sample_count) {
+            continue;
+          }
+          ++received;
+          const auto pts = pkt->frame_index();
+          if (received == 1) {
+            first_output = i;
+          }
+          const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - starts[received - 1]
+          )
+                            .count();
+          const auto start_us = std::chrono::duration_cast<std::chrono::microseconds>(starts[received - 1] - epoch).count();
+          std::fprintf(metrics.get(), "%d,%lld,%d,%zu,%lld,%lld\n", i, static_cast<long long>(pts), static_cast<int>(pkt->is_idr()), pkt->data_size(), static_cast<long long>(us), static_cast<long long>(start_us));
+          if (pts != received || ((received == 1 || received == 5) && !pkt->is_idr()) || std::fwrite(pkt->data(), 1, pkt->data_size(), dump.get()) != pkt->data_size()) {
+            BOOST_LOG(error) << "AV1 probe packet mismatch at " << received << " pts=" << pts;
+            return -1;
+          }
+          max_lag = std::max(max_lag, i - received);
+        }
+      }
+      BOOST_LOG(info) << "AV1 probe output=" << received << " first packet after frame " << first_output
+                      << ", maximum lag=" << max_lag << " frames, 1ms timer=" << short_period;
+      const bool control = std::getenv("SUNSHINE_AV1_QUEUE_CONTROL") != nullptr;
+      return received == sample_count && (control || (first_output == 1 && max_lag <= 1)) ? 0 : -1;
+    }
+#endif
+    for (int attempt = 1; !packets->peek(); ++attempt) {
+      if (attempt > 32 || encode(attempt, *session, packets, nullptr, {})) {
         return -1;
       }
     }
@@ -3388,6 +3661,50 @@ namespace video {
       return -1;
     }
 
+#ifdef SUNSHINE_QCOM_VIDEO
+    if (encoder.name == "mediafoundation" && config.dynamicRange && !config.chromaSamplingType && (config.videoFormat == format_hevc || config.videoFormat == format_av1)) {
+      auto *av = dynamic_cast<avcodec_encode_session_t *>(session.get());
+      auto *raw = dynamic_cast<packet_raw_avcodec *>(packet.get());
+      if (!av || !raw || !raw->av_packet) {
+        return -1;
+      }
+      // The direct path validates each IDR. Check ordinary MF output too:
+      // a transform can accept P010 but silently emit an eight-bit sequence.
+      if (av->qcom_encoder) {
+        qcom_hdr_modes.fetch_or(1u << config.videoFormat);
+      } else if (config.videoFormat == format_hevc ? cbs::make_sps_hevc(av->avcodec_ctx.get(), raw->av_packet, true).sps.old.size() == 0 : !qcom::av1_sequence(*av->avcodec_ctx, *raw->av_packet, true)) {
+        return -1;
+      }
+    }
+    if (std::getenv("SUNSHINE_PROBE_ONLY") && std::getenv("SUNSHINE_DUMP_PROBE")) {
+      auto *av = dynamic_cast<avcodec_encode_session_t *>(session.get());
+      if (av && av->qcom_encoder) {
+        // Exercise the queue, on-demand IDR and repeated parameter sets with
+        // validate_config's dummy frame only. No desktop pixels are recorded.
+        const bool av1 = av->qcom_encoder->is_av1();
+        const char *path = av1 ? "probe-main10.obu" : "probe-main10.hevc";
+        std::unique_ptr<FILE, decltype(&std::fclose)> file(std::fopen(path, "wb"), std::fclose);
+        if (!file || std::fwrite(packet->data(), 1, packet->data_size(), file.get()) != packet->data_size()) {
+          return -1;
+        }
+        for (int i = 2; i <= 120; ++i) {
+          if (i == 5) {
+            session->request_idr_frame();
+          } else {
+            session->request_normal_frame();
+          }
+          if (encode(i, *session, packets, nullptr, {}) || !packets->peek()) {
+            return -1;
+          }
+          auto next = packets->pop();
+          if (next->frame_index() != i || (i == 5 && !next->is_idr()) || std::fwrite(next->data(), 1, next->data_size(), file.get()) != next->data_size()) {
+            return -1;
+          }
+        }
+        BOOST_LOG(info) << "Qualcomm " << (av1 ? "AV1" : "HEVC") << " Main10 probe wrote 120 dummy frames";
+      }
+    }
+#endif
     int flag = 0;
 
     // This check only applies for H.264 and HEVC
@@ -3580,7 +3897,16 @@ namespace video {
       };
 
       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
-        const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0, 0};
+        config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0, 0};
+#ifdef SUNSHINE_QCOM_VIDEO
+        // The offline native-size test covers non-16:9 crop and fractional rate.
+        if (encoder.name == "mediafoundation" && std::getenv("SUNSHINE_PROBE_ONLY") && std::getenv("SUNSHINE_DUMP_PROBE") && std::getenv("SUNSHINE_QCOM_NATIVE")) {
+          config.width = 2944;
+          config.height = 1840;
+          config.framerateX100 = 5994;
+          config.bitrate = 12000;
+        }
+#endif
 
         reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
         if (!disp) {
@@ -3712,6 +4038,9 @@ namespace video {
     auto previous_encoder = chosen_encoder;
     chosen_encoder = nullptr;
     codec_encoders.fill(nullptr);
+#ifdef SUNSHINE_QCOM_VIDEO
+    qcom_hdr_modes = 0;
+#endif
     active_hevc_mode = config::video.hevc_mode;
     active_av1_mode = config::video.av1_mode;
     modes.mpeg2 = config::video.mpeg2_mode;
