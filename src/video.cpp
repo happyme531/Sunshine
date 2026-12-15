@@ -463,8 +463,17 @@ namespace video {
     avcodec_encode_session_t(avcodec_encode_session_t &&other) noexcept = default;
 
     ~avcodec_encode_session_t() {
+#ifdef SUNSHINE_QCOM_VIDEO
+      if (track_mf) {
+        // The X1 MFT owns independent input samples. Unbind the converter
+        // while the MFT workers still exist. ClearState after releasing the
+        // MFT has blocked on the D3D11 context lock. FFmpeg retains
+        // its own device reference through hw_frames_ctx until after drain.
+        device.reset();
+      }
+#endif
       // Flush any remaining frames in the encoder if the encoder started up (frame num > 0)
-      if (avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
+      if (avcodec_ctx && avcodec_ctx->frame_num > 0 && avcodec_send_frame(avcodec_ctx.get(), nullptr) == 0) {
         packet_raw_avcodec pkt;
         while (avcodec_receive_packet(avcodec_ctx.get(), pkt.av_packet) == 0);
       }
@@ -2547,7 +2556,8 @@ namespace video {
     );
 #ifdef SUNSHINE_QCOM_VIDEO
     session->qcom_encoder = std::move(qcom_encoder);
-    session->track_mf = encoder.name == "mediafoundation" && !session->qcom_encoder;
+    session->track_mf = encoder.name == "mediafoundation" && sw_fmt == AV_PIX_FMT_NV12 && session->avcodec_ctx->hw_frames_ctx &&
+                        qcom::Encoder::supported(static_cast<ID3D11Device *>(session->device->data));
 #endif
 
     return session;

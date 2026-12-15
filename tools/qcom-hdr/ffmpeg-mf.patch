@@ -1,5 +1,5 @@
 diff --git a/libavcodec/mfenc.c b/libavcodec/mfenc.c
-index b5173526..725c7566 100644
+index b5173526..e311eb0e 100644
 --- a/libavcodec/mfenc.c
 +++ b/libavcodec/mfenc.c
 @@ -41,7 +41,7 @@ typedef struct MFContext {
@@ -128,7 +128,7 @@ index b5173526..725c7566 100644
                  return ret;
              if (!c->async_need_input)
                  return AVERROR(EAGAIN);
-@@ -530,11 +586,14 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+@@ -530,11 +586,16 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
              av_log(avctx, AV_LOG_ERROR, "failed processing input: %s\n", ff_hr_str(hr));
              return AVERROR_EXTERNAL;
          }
@@ -136,6 +136,8 @@ index b5173526..725c7566 100644
 +        if (c->async_events)
 +            c->async_need_input--;
      } else if (!c->draining) {
++        if (c->opt_snapshot && c->stream_started)
++            IMFTransform_ProcessMessage(c->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, c->in_stream_id);
          hr = IMFTransform_ProcessMessage(c->mft, MFT_MESSAGE_COMMAND_DRAIN, 0);
 -        if (FAILED(hr))
 +        if (FAILED(hr)) {
@@ -145,7 +147,7 @@ index b5173526..725c7566 100644
          // Some MFTs (AC3) will send a frame after each drain command (???), so
          // this is required to make draining actually terminate.
          c->draining = 1;
-@@ -545,7 +604,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
+@@ -545,7 +606,7 @@ static int mf_send_sample(AVCodecContext *avctx, IMFSample *sample)
      return 0;
  }
  
@@ -154,7 +156,7 @@ index b5173526..725c7566 100644
  {
      MFContext *c = avctx->priv_data;
      HRESULT hr;
-@@ -559,7 +618,7 @@ static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
+@@ -559,7 +620,7 @@ static int mf_receive_sample(AVCodecContext *avctx, IMFSample **out_sample)
          sample = NULL;
  
          if (c->async_events) {
@@ -163,7 +165,7 @@ index b5173526..725c7566 100644
                  return ret;
              if (!c->async_have_output || c->draining_done) {
                  ret = 0;
-@@ -635,6 +694,12 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+@@ -635,6 +696,12 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
  
      if (!c->frame->buf[0]) {
          ret = ff_encode_get_frame(avctx, c->frame);
@@ -176,7 +178,7 @@ index b5173526..725c7566 100644
          if (ret < 0 && ret != AVERROR_EOF)
              return ret;
      }
-@@ -676,7 +741,8 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+@@ -676,7 +743,8 @@ static int mf_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
      if (ret < 0 && ret != AVERROR(EAGAIN) && ret != AVERROR_EOF)
          return ret;
  
@@ -186,7 +188,7 @@ index b5173526..725c7566 100644
      if (ret < 0)
          return ret;
  
-@@ -805,6 +871,28 @@ static int64_t mf_encv_output_score(AVCodecContext *avctx, IMFMediaType *type)
+@@ -805,6 +873,28 @@ static int64_t mf_encv_output_score(AVCodecContext *avctx, IMFMediaType *type)
      return score;
  }
  
@@ -215,7 +217,7 @@ index b5173526..725c7566 100644
  static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
  {
      MFContext *c = avctx->priv_data;
-@@ -821,7 +909,12 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
+@@ -821,7 +911,12 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
  
      ff_MFSetAttributeRatio((IMFAttributes *)type, &MF_MT_FRAME_RATE, framerate.num, framerate.den);
  
@@ -229,7 +231,7 @@ index b5173526..725c7566 100644
      if (avctx->codec_id == AV_CODEC_ID_H264) {
          UINT32 profile = ff_eAVEncH264VProfile_Base;
          switch (avctx->profile) {
-@@ -877,8 +970,15 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
+@@ -877,8 +972,15 @@ static int mf_encv_output_adjust(AVCodecContext *avctx, IMFMediaType *type)
          if (c->opt_enc_scenario >= 0)
              ICodecAPI_SetValue(c->codec_api, &ff_CODECAPI_AVScenarioInfo, FF_VAL_VT_UI4(c->opt_enc_scenario));
  
@@ -247,7 +249,7 @@ index b5173526..725c7566 100644
      }
  
      return 0;
-@@ -889,7 +989,7 @@ static int64_t mf_encv_input_score(AVCodecContext *avctx, IMFMediaType *type)
+@@ -889,7 +991,7 @@ static int64_t mf_encv_input_score(AVCodecContext *avctx, IMFMediaType *type)
      enum AVPixelFormat pix_fmt = ff_media_type_to_pix_fmt((IMFAttributes *)type);
  
      if (avctx->pix_fmt == AV_PIX_FMT_D3D11) {
@@ -256,7 +258,7 @@ index b5173526..725c7566 100644
              return -1; // can not use
          }
      }
-@@ -907,7 +1007,7 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
+@@ -907,7 +1009,7 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
      AVRational framerate;
  
      if (avctx->pix_fmt == AV_PIX_FMT_D3D11) {
@@ -265,7 +267,7 @@ index b5173526..725c7566 100644
              av_log(avctx, AV_LOG_ERROR, "unsupported input pixel format set\n");
              return AVERROR(EINVAL);
          }
-@@ -918,6 +1018,9 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
+@@ -918,6 +1020,9 @@ static int mf_encv_input_adjust(AVCodecContext *avctx, IMFMediaType *type)
          }
      }
  
@@ -275,7 +277,7 @@ index b5173526..725c7566 100644
      ff_MFSetAttributeSize((IMFAttributes *)type, &MF_MT_FRAME_SIZE, avctx->width, avctx->height);
      IMFAttributes_SetUINT32(type, &MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
  
-@@ -1292,6 +1395,29 @@ static int mf_init_encoder(AVCodecContext *avctx)
+@@ -1292,6 +1397,29 @@ static int mf_init_encoder(AVCodecContext *avctx)
      if ((ret = mf_setup_context(avctx)) < 0)
          return ret;
  
@@ -305,16 +307,24 @@ index b5173526..725c7566 100644
      if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER && c->async_events &&
          c->is_video && !avctx->extradata) {
          int sleep = 10000, total = 0;
-@@ -1374,6 +1500,8 @@ static int mf_close(AVCodecContext *avctx)
+@@ -1374,6 +1502,16 @@ static int mf_close(AVCodecContext *avctx)
  {
      MFContext *c = avctx->priv_data;
  
++    // Finish the D3D11 session explicitly before tearing down the MFT's
++    // worker threads. Disconnect the DXGI manager while it is still valid.
++    if (c->opt_snapshot && c->mft) {
++        if (c->stream_started)
++            IMFTransform_ProcessMessage(c->mft, MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
++        if (c->dxgiManager)
++            IMFTransform_ProcessMessage(c->mft, MFT_MESSAGE_SET_D3D_MANAGER, 0);
++    }
 +    if (c->output_timer)
 +        CloseHandle(c->output_timer);
      if (c->codec_api)
          ICodecAPI_Release(c->codec_api);
  
-@@ -1471,6 +1599,10 @@ static const AVOption venc_opts[] = {
+@@ -1471,6 +1609,10 @@ static const AVOption venc_opts[] = {
      { "display_remoting_with_feature_map", "Display remoting with feature map", 0, AV_OPT_TYPE_CONST, {.i64 = ff_eAVScenarioInfo_DisplayRemotingWithFeatureMap}, 0, 0, VE, .unit = "scenario"},
  
      {"quality",       "Quality", OFFSET(opt_enc_quality), AV_OPT_TYPE_INT, {.i64 = -1}, -1, 100, VE},

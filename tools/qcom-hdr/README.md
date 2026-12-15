@@ -1,6 +1,6 @@
 # Sunshine for Qualcomm X1-85 on Windows ARM64
 
-This experimental fork adds HEVC Main 10 and AV1 Main 10 through a driver-specific D3D11 Video backend. Select **Media Foundation** or let Sunshine choose it automatically. The 8-bit encoders continue to use Media Foundation. The tray, web UI, protocol and service launcher come from the same Sunshine base.
+This experimental fork adds HEVC Main 10 and AV1 Main 10 through a driver-specific D3D11 Video backend. Select **Media Foundation** or let Sunshine choose it automatically. The 8-bit encoders continue to use Media Foundation. The X1-85 converter unbinds its views while the transform remains alive. Each input sample owns an independent texture. The tray, web UI, protocol and service launcher come from the same Sunshine base.
 
 ## Scope
 
